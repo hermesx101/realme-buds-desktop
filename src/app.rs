@@ -205,6 +205,16 @@ impl App {
 
     // state ----------------------------------------------------------------
     fn on_state(&mut self, s: State) {
+        if s.is_air6() != self.state.is_air6() {
+            self.pending = None;
+            self.find_on = false;
+            if let Some(w) = &self.win {
+                w.set_page(0);
+                w.set_dialog_open(false);
+                w.set_touch_visible(false);
+                w.set_find_menu_open(false);
+            }
+        }
         if let Some(Pending::HdSound(on)) = self.pending {
             if !s.connected || s.misc.get(&proto::MISC_HIRES) != Some(&!on) {
                 self.pending = None;
@@ -297,7 +307,7 @@ impl App {
         let Some(mut t) = tiles.row_data(i) else { return };
         let on = !t.on;
         match TILES[i].misc {
-            Some(proto::MISC_HIRES) => {
+            Some(proto::MISC_HIRES) if self.state.is_air6() => {
                 self.pending = Some(Pending::HdSound(on));
                 view::warn_hd_sound(&w, on);
                 return;
@@ -432,7 +442,7 @@ impl App {
         let cur = self.state.touch.get(&(side, gesture)).copied();
         let entries: Vec<_> = proto::gesture_actions(gesture, self.state.is_air6())
             .iter()
-            .map(|c| view::entry(proto::action_name(*c).unwrap_or(""), Some(*c) == cur, true))
+            .map(|c| view::entry(proto::action_name(*c, self.state.is_air6()).unwrap_or(""), Some(*c) == cur, true))
             .collect();
         if let Some(w) = &self.win {
             w.set_touch_entries(ModelRc::from(std::rc::Rc::new(VecModel::from(entries))));
@@ -548,13 +558,13 @@ fn wire(w: &MainWindow) {
         with(|a| {
             let Some(w) = &a.win else { return };
             let gains = w.get_gains().iter().map(|g| g as i8).collect();
-            a.send(Cmd::SetEq(w.get_edit_id() as u8, Some(gains)));
+            a.send(Cmd::SaveEq(w.get_edit_id() as u8, gains));
         });
     });
     w.on_eq_chosen(|i| {
         post(move |a| {
             if let Some((id, _)) = view::eq_items(&a.state).get(i as usize) {
-                a.send(Cmd::SetEq(*id, None));
+                a.send(Cmd::SetEq(*id));
             }
         })
     });

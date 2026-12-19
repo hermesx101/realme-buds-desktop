@@ -56,7 +56,7 @@ pub const SIDE_LEFT: u8 = 0x01;
 pub const SIDE_RIGHT: u8 = 0x02;
 pub const GESTURES: [(u16, &str); 3] = [(0x0201, "Double tap"), (0x0301, "Triple tap"), (0x0401, "Press and hold")];
 
-pub fn action_name(code: u8) -> Option<&'static str> {
+pub fn action_name(code: u8, air6: bool) -> Option<&'static str> {
     Some(match code {
         0x00 => "None",
         0x01 => "Play / pause",
@@ -64,7 +64,7 @@ pub fn action_name(code: u8) -> Option<&'static str> {
         0x06 => "Next track",
         0x0B => "Volume up",
         0x0C => "Volume down",
-        0x0D => "Switch device",
+        0x0D if air6 => "Switch device",
         0x04 => "Voice assistant",
         0x08 => "Noise control",
         0x11 => "Game mode",
@@ -231,7 +231,7 @@ impl Default for State {
 /// Update state from one inbound packet. Returns true if anything changed.
 /// Short or malformed payloads are read as far as they go instead of failing.
 pub fn apply(state: &mut State, cmd: u16, p: &[u8]) -> bool {
-    if matches!(cmd, 0x8124 | 0x0508) {
+    if matches!(cmd, 0x8124 | 0x0508) && state.is_air6() {
         let data = if cmd == 0x8124 && p.first() == Some(&0) { &p[1..] } else { p };
         if let [0xfb, 5, v] = data {
             if (-5..=5).contains(&(*v as i8)) {
@@ -241,7 +241,7 @@ pub fn apply(state: &mut State, cmd: u16, p: &[u8]) -> bool {
         }
         return false;
     }
-    if cmd == RESP | FIT_TEST {
+    if cmd == RESP | FIT_TEST && state.is_air6() {
         state.fit = if p.first() == Some(&0) { None } else { Some([None, None]) };
         return true;
     }
@@ -250,7 +250,7 @@ pub fn apply(state: &mut State, cmd: u16, p: &[u8]) -> bool {
             0x01 => battery(state, p),
             0x02 => wear(state, p),
             0x03 => anc(state, p),
-            0x04 if p.len() >= 3 => {
+            0x04 if p.len() >= 3 && state.is_air6() => {
                 let mut result = [None; 2];
                 for pair in p[1..].chunks_exact(2) {
                     if matches!(pair[0], 1 | 2) { result[pair[0] as usize - 1] = Some(pair[1]); }
@@ -271,8 +271,10 @@ pub fn apply(state: &mut State, cmd: u16, p: &[u8]) -> bool {
     match cmd & !RESP {
         BATTERY_REQ => battery(state, p),
         FIRMWARE_REQ => state.firmware = firmware(p),
+        STATUS_REQ if !state.is_air6() => wear(state, p),
         STATUS_REQ => {
-            if state.is_air6() { state.wear.remove(&1); state.wear.remove(&2); }
+            state.wear.remove(&1);
+            state.wear.remove(&2);
             wear(state, p);
             state.wear_reads = state.wear_reads.wrapping_add(1);
         }
@@ -320,7 +322,8 @@ fn custom_eqs(state: &mut State, p: &[u8]) {
         let Some(&nb) = p.get(i + 5 + nlen) else { break };
         let name = String::from_utf8_lossy(&p[i + 5..i + 5 + nlen]).into_owned();
         let end = i + 6 + nlen + 3 * nb as usize;
-        if end > p.len() { return; }
+        if end > p.len() && state.is_air6() { return; }
+        let end = end.min(p.len());
         out.insert(p[i + 3], (name, p[i..end].to_vec()));
         i = end;
     }
@@ -473,7 +476,11 @@ mod tests {
 
     #[test]
     fn air6_bass_and_fit() {
-        let mut s = State::default();
+        let mut s = State { name: "realme Buds Air7".into(), ..Default::default() };
+        apply(&mut s, 0x8124, &[0, 251, 5, 255]);
+        apply(&mut s, NOTIFY, &[4, 1, 1, 2, 1]);
+        assert_eq!((s.bass, s.fit), (None, None));
+        s.name = "realme Buds Air6".into();
         assert!(apply(&mut s, 0x8124, &[0, 251, 5, 255]));
         assert_eq!(s.bass, Some(-1));
         assert!(!apply(&mut s, 0x8124, &[0, 251, 5, 6]));

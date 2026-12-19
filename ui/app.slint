@@ -240,7 +240,7 @@ export component MainWindow inherits Window {
     height: clamp(home-h, 600px, 760px);
 
     in-out property <bool> show-colours;
-    property <bool> find-menu-open;
+    in-out property <bool> find-menu-open;
     public function open-overflow() {
         show-colours = false;
         if air6 { find-menu-open = true; }
@@ -388,6 +388,7 @@ export component MainWindow inherits Window {
             }
 
             if !dynamic: OptionRow {
+                air6: root.air6;
                 x: 14px;
                 y: air6 ? 10px : 44px;
                 width: 380px;
@@ -466,7 +467,7 @@ export component MainWindow inherits Window {
             property <bool> fit: root.air6 && i == 3;
             icon: fit ? @image-url("icons/headphones.svg") : Icons.tiles[i];
             caption: fit ? "Earbud fit test" : t.caption;
-            tip: fit ? "Check the seal of both ear tips." : t.tip;
+            tip: fit ? "Check the seal of both ear tips." : root.air6 && i == 1 ? "Changing HD sound can disconnect the buds. Windows uses AAC or SBC." : t.tip;
             on: fit ? root.fit-running : t.on;
             enabled: fit ? root.connected : t.enabled;
             clicked => {
@@ -614,14 +615,34 @@ export component MainWindow inherits Window {
                 enabled: g.enabled;
                 clicked => {
                     root.touch-opened(side, gi);
-                    root.menu-x = 20px + side * 210px;
-                    root.menu-y = min(root.height - 204px, sub-body-y + 208px + gi * 50px);
-                    root.touch-visible = true;
+                    if !root.air6 {
+                        root.menu-x = parent.x + self.x;
+                        root.menu-y = parent.y + self.y + self.height;
+                        touch-menu.show();
+                    } else {
+                        root.menu-x = 20px + side * 210px;
+                        root.menu-y = min(root.height - 204px, sub-body-y + 208px + gi * 50px);
+                        root.touch-visible = true;
+                    }
                 }
             }
         }
 
-        if root.touch-visible: Rectangle {
+        touch-menu := PopupWindow {
+            x: root.menu-x;
+            y: root.menu-y;
+            close-policy: close-on-click-outside;
+            MenuBody {
+                width: 170px;
+                entries: touch-entries;
+                activated(i) => {
+                    touch-menu.close();
+                    root.touch-chosen(i);
+                }
+            }
+        }
+
+        if root.air6 && root.touch-visible: Rectangle {
             TouchArea { clicked => { root.touch-visible = false; } }
             MenuBody {
                 x: root.menu-x;
@@ -874,14 +895,21 @@ export component MainWindow inherits Window {
                     alignment: end;
                     spacing: 8px;
                     padding-top: 4px;
-                    for b[i] in (root.page == 5 ? ["Cancel", "Play sound"] : ["Cancel", "Continue"]): Rectangle {
-                        width: 124px;
+                    for b[i] in (!root.air6 ? ["Yes", "No"] : root.page == 5 ? ["Cancel", "Play sound"] : ["Cancel", "Continue"]): Rectangle {
+                        width: root.air6 ? 124px : 76px;
                         height: 30px;
                         border-radius: 8px;
                         border-width: 1px;
                         border-color: Theme.line;
                         background: bta.has-hover ? Theme.line : Theme.raised;
-                        Text {
+                        if !root.air6: Text {
+                            text: b;
+                            color: Theme.text;
+                            font-size: Theme.body;
+                            font-family: Theme.font;
+                        }
+
+                        if root.air6: Text {
                             text: b;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -896,7 +924,7 @@ export component MainWindow inherits Window {
                                 root.dialog-open = false;
                                 if root.page == 5 {
                                     if i == 1 && root.locator-ready { root.locator-request(true); }
-                                } else { root.dialog-answered(i == 1); }
+                                } else { root.dialog-answered(root.air6 ? i == 1 : i == 0); }
                             }
                         }
                     }

@@ -274,12 +274,13 @@ export component OptionRow inherits Rectangle {
     property <length> overflow: max(0, row.preferred-width - root.width);
     property <length> pill-x: -100px;
 
+    in property <bool> air6;
     // Bring the selected custom preset into view once layout has settled.
     changed pill-x => {
-        offset = clamp(pill-x - self.width / 2, 0px, overflow);
+        if air6 { offset = clamp(pill-x - self.width / 2, 0px, overflow); }
     }
     changed overflow => {
-        offset = clamp(pill-x - self.width / 2, 0px, overflow);
+        if air6 { offset = clamp(pill-x - self.width / 2, 0px, overflow); }
     }
     property <bool> dragged;
 
@@ -307,7 +308,7 @@ export component OptionRow inherits Rectangle {
         row := HorizontalLayout {
             y: 4px;
             height: 18px;
-            spacing: root.items.length >= 6 ? 16px : 22px;
+            spacing: root.air6 && root.items.length >= 6 ? 16px : 22px;
             alignment: start;
             for t[i] in items: cell := Rectangle {
                 width: label.preferred-width;
@@ -321,7 +322,7 @@ export component OptionRow inherits Rectangle {
 
                 if i == root.current: Rectangle {
                     init => { root.pill-x = cell.x + cell.width / 2; }
-                    changed cell-x => { root.pill-x = cell.x + cell.width / 2; }
+                    changed cell-x => { if root.air6 { root.pill-x = cell.x + cell.width / 2; } }
                     property <length> cell-x: cell.x;
                     changed width => { root.pill-x = cell.x + cell.width / 2; }
                 }

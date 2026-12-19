@@ -216,7 +216,7 @@ pub fn run(dir: &Path, scale: f32, no_assets: bool) -> Result<(), String> {
             ui.set_page(1);
             shot("air6_buttons")?;
             let entries: Vec<_> = proto::gesture_actions(0x301, true).iter()
-                .map(|&c| view::entry(proto::action_name(c).unwrap(), c == 13, true)).collect();
+                .map(|&c| view::entry(proto::action_name(c, true).unwrap(), c == 13, true)).collect();
             ui.set_touch_entries(slint::ModelRc::new(slint::VecModel::from(entries)));
             let position = slint::LogicalPosition::new(80.0, 277.0);
             let button = slint::platform::PointerEventButton::Left;

@@ -52,7 +52,7 @@ pub struct TileDef {
 
 pub const TILES: [TileDef; 6] = [
     TileDef { caption: "Game mode", tip: "Lowers latency so sound stays in sync with the picture.", misc: Some(proto::MISC_GAME) },
-    TileDef { caption: "HD sound", tip: "Changing HD sound can disconnect the buds. Windows uses AAC or SBC.", misc: Some(proto::MISC_HIRES) },
+    TileDef { caption: "HD sound", tip: "Uses LHDC 5.0 on phones that support it; Windows uses AAC or SBC.", misc: Some(proto::MISC_HIRES) },
     TileDef { caption: "Volume enhancer", tip: "Raises the maximum volume of the buds.", misc: None },
     TileDef { caption: "Dual connection", tip: "Stays connected to two devices at once and switches between them.", misc: Some(proto::MISC_MULTIPOINT) },
     TileDef { caption: "Auto play/pause", tip: "Taking a bud out pauses playback; putting it back in resumes.", misc: Some(proto::MISC_AUTOPAUSE) },
@@ -232,13 +232,13 @@ pub fn render(w: &MainWindow, s: &State, photos: &mut Photos, x: &Extra) {
     w.set_bass_known(s.bass.is_some());
     w.set_audio_locator(cfg!(windows) && s.is_air6());
     w.set_locator_ready(s.can_locate());
-    w.set_fit_ready(en && wears == [Some(IN_EAR); 2]);
+    w.set_fit_ready(s.is_air6() && en && wears == [Some(IN_EAR); 2]);
     w.set_dynamic(dyn_on);
     w.set_dynamic_enabled(en && s.misc.contains_key(&proto::MISC_DYNAUDIO));
     let eqs = eq_items(s);
     let cur = if en { s.eq_preset.and_then(|p| eqs.iter().position(|(k, _)| *k == p)) } else { None };
     w.set_eq_items(model(eqs.into_iter().map(|(_, n)| SharedString::from(n)).collect()));
-    w.set_can_edit(en && s.eq_preset.and_then(|id| s.custom_eqs.get(&id)).is_some_and(|(_, raw)| {
+    w.set_can_edit(s.is_air6() && en && s.eq_preset.and_then(|id| s.custom_eqs.get(&id)).is_some_and(|(_, raw)| {
         proto::eq_bands(raw).is_some_and(|b| b.len() == 6 && raw[1..3] == [0xfa, 6])
     }));
     w.set_missing_eq(en && s.custom_eqs.is_empty());
@@ -268,7 +268,7 @@ pub fn render(w: &MainWindow, s: &State, photos: &mut Photos, x: &Extra) {
             .map(|(g, name)| {
                 let code = s.touch.get(&(side, *g)).copied();
                 let action = match code {
-                    Some(c) => proto::action_name(c).map(str::to_string).unwrap_or_else(|| format!("Action 0x{c:02X}")),
+                    Some(c) => proto::action_name(c, s.is_air6()).map(str::to_string).unwrap_or_else(|| format!("Action 0x{c:02X}")),
                     None => String::new(),
                 };
                 TouchData { gesture: (*name).into(), action: action.into(), enabled: en && code.is_some() }
