@@ -19,10 +19,13 @@ mod windows;
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Refresh,
+    CheckWear,
     SetAnc(u8),
     SetMisc(u8, bool),
     SetTouch(u8, u16, u8),
-    SetEq(u8),
+    SetEq(u8, Option<Vec<i8>>),
+    Fit(bool),
+    SetBass(i8),
     SetBand(u8, i8),
     SetVolBoost(bool),
     SetDynamicAudio(bool),
@@ -98,7 +101,7 @@ fn run(t: &mut dyn Transport, rx: Receiver<Msg>, tx: Sender<Msg>, publish: Arc<d
         while rx.try_recv().is_ok() {}
         let snapshot = {
             let mut s = state.lock().unwrap();
-            s.name = link.name.clone();
+            *s = State { name: link.name.clone(), ..Default::default() };
             s.connected = true;
             s.clone()
         };
@@ -195,22 +198,37 @@ impl Session {
     }
 
     fn refresh(&mut self) {
+        let air6 = self.state.lock().unwrap().is_air6();
         self.send(proto::BATTERY_REQ, &[]);
         self.send(proto::STATUS_REQ, &[]);
-        for t in [proto::ANC_TYPE_MODE, proto::ANC_TYPE_CYCLE, proto::ANC_TYPE_LEVEL] {
+        for t in [proto::ANC_TYPE_MODE, proto::ANC_TYPE_CYCLE] {
             self.send(proto::ANC_REQ, &[t, 1]);
         }
-        let mut misc = vec![proto::MISC_ALL.len() as u8];
-        misc.extend_from_slice(&proto::MISC_ALL);
+        if !air6 {
+            self.send(proto::ANC_REQ, &[proto::ANC_TYPE_LEVEL, 1]);
+        }
+        let mut misc = vec![0];
+        misc.extend(proto::MISC_ALL.into_iter().filter(|kind| {
+            !air6 || *kind != proto::MISC_MULTIPOINT
+        }));
+        misc[0] = (misc.len() - 1) as u8;
         self.send(proto::MISC_REQ, &misc);
-        self.send(proto::EQ_CUSTOM_REQ, &[]);
         self.send(proto::EQ_PRESET_REQ, &[]);
+        self.send(proto::EQ_CUSTOM_REQ, &[]);
         self.send(proto::VOLBOOST_REQ, &[]);
-        self.send(proto::BANDS_REQ, &[]);
+        self.send(if air6 { proto::BASS_REQ } else { proto::BANDS_REQ }, &[]);
         self.send(proto::TOUCH_REQ, &[0x02, 0x03, 0x01]);
         self.send(proto::FIRMWARE_REQ, &[]);
-        self.send(proto::MULTI_REQ, &[]);
-        self.send(proto::SUB_SET, &[0x09, 0x01, 0x02, 0x03, 0x05, 0x06]);
+        if !air6 {
+            self.send(proto::MULTI_REQ, &[]);
+        }
+        if air6 && self.state.lock().unwrap().custom_eqs.is_empty() {
+            self.send(proto::EQ_CUSTOM_REQ, &[]);
+        }
+        // The Air6 sends notifications immediately and ignores multi-subscribe.
+        if !air6 {
+            self.send(proto::SUB_SET, &[0x09, 0x01, 0x02, 0x03, 0x05, 0x06]);
+        }
     }
 
     fn set_misc(&mut self, kind: u8, on: bool) {
@@ -219,29 +237,53 @@ impl Session {
     }
 
     fn run(&mut self, c: Cmd) {
+        let air6 = self.state.lock().unwrap().is_air6();
         match c {
+            Cmd::SetMisc(proto::MISC_MULTIPOINT, _)
+            | Cmd::SetBand(..) | Cmd::SetDynamicAudio(_) if air6 => return,
+            Cmd::Fit(start) => {
+                if air6 {
+                    // Subscribe to result event 04 just as in the hardware test.
+                    if start { self.send(0x0201, &[4]); }
+                    self.send(proto::FIT_TEST, &[start as u8]);
+                }
+            }
+            Cmd::SetBass(v) => {
+                if air6 && (-5..=5).contains(&v) {
+                    self.send(proto::BAND_SET, &[0xfb, 5, v as u8]);
+                    self.send(proto::BASS_REQ, &[]);
+                }
+            }
+            Cmd::CheckWear => self.send(proto::STATUS_REQ, &[]),
             Cmd::Refresh => self.refresh(),
             Cmd::SetAnc(mode) => {
                 self.send(proto::ANC_SET, &[proto::ANC_TYPE_MODE, 1, mode]);
                 self.send(proto::ANC_REQ, &[proto::ANC_TYPE_MODE, 1]);
-                self.send(proto::ANC_REQ, &[proto::ANC_TYPE_LEVEL, 1]);
+                if !air6 {
+                    self.send(proto::ANC_REQ, &[proto::ANC_TYPE_LEVEL, 1]);
+                }
             }
-            Cmd::SetMisc(kind, on) => self.set_misc(kind, on),
+            Cmd::SetMisc(kind, on) => {
+                self.set_misc(kind, on);
+                if air6 && kind == proto::MISC_DYNAUDIO { self.send(proto::BASS_REQ, &[]); }
+            }
             Cmd::SetTouch(side, gesture, action) => {
                 let g = gesture.to_le_bytes();
                 self.send(proto::TOUCH_SET, &[1, side, g[0], g[1], action]);
                 self.send(proto::TOUCH_REQ, &[0x02, 0x03, 0x01]);
             }
-            Cmd::SetEq(id) => {
-                if proto::EQ_PRESETS.iter().any(|(k, _)| *k == id) {
+            Cmd::SetEq(id, gains) => {
+                if (air6 && gains.is_none()) || proto::EQ_PRESETS.iter().any(|(k, _)| *k == id) {
                     self.send(proto::EQ_PRESET_SET, &[id]);
                 } else {
                     let raw = self.state.lock().unwrap().custom_eqs.get(&id).map(|(_, raw)| raw.clone());
-                    if let Some(raw) = raw {
-                        self.send(proto::EQ_CUSTOM_SET, raw.get(1..).unwrap_or(&[]));
+                    if let Some(payload) = raw.and_then(|r| proto::custom_write(&r, gains.as_deref())) {
+                        self.send(proto::EQ_CUSTOM_SET, &payload);
+                        self.send(proto::EQ_CUSTOM_REQ, &[]);
                     }
                 }
                 self.send(proto::EQ_PRESET_REQ, &[]);
+                if air6 { self.send(proto::BASS_REQ, &[]); }
             }
             Cmd::SetBand(band, value) => {
                 self.send(proto::BAND_SET, &[0xFB, 0x05, value as u8, band]);
@@ -284,6 +326,67 @@ mod tests {
         drop(_tx);
         let s = Session { writer: Box::new(Rec(log.clone())), replies: rx, seq: 0, state: Arc::new(Mutex::new(State::default())), alive: true };
         (s, log)
+    }
+
+    #[test]
+    #[ignore = "requires a connected Air6 and exclusive access to its control channel"]
+    fn live_air6() {
+        let (tx, rx) = channel();
+        let _handle = start(move |s| { let _ = tx.send(s); });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let s = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            assert!(s.is_air6());
+            if !s.firmware.is_empty() {
+                println!("{} firmware {}, battery {:?}, ANC {:?}, EQ {:?}, custom EQ count {}",
+                    s.name, s.firmware, s.battery, s.anc_level, s.eq_preset, s.custom_eqs.len());
+                for (id, (_, raw)) in &s.custom_eqs {
+                    println!("slot {id} limits {:?}, bands {:?}", &raw[1..3], proto::eq_bands(raw));
+                }
+                assert!(!s.battery.is_empty() && s.anc_mode.is_some() && s.eq_preset.is_some());
+                assert!(s.misc.contains_key(&proto::MISC_GAME) && !s.touch.is_empty());
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn air6_refresh_skips_unsupported_commands() {
+        struct Echo(Sender<u16>, Vec<(u16, Vec<u8>)>);
+        impl Write for Echo {
+            fn write(&mut self, frame: &[u8]) -> std::io::Result<usize> {
+                let (cmd, payload) = proto::Deframer::default().feed(frame).pop().unwrap();
+                let (expected, bytes) = self.1.pop().expect("unexpected command");
+                assert_eq!((cmd, payload), (expected, bytes));
+                self.0.send(cmd).unwrap();
+                Ok(frame.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let (mut s, _) = session();
+        s.state.lock().unwrap().name = "realme Buds Air6".into();
+        let (tx, rx) = channel();
+        s.replies = rx;
+        let mut expected = vec![
+            (0x106, vec![]), (0x109, vec![]), (0x10c, vec![1, 1]), (0x10c, vec![2, 1]),
+            (0x10d, vec![5, 4, 6, 8, 0x18, 0x1d]), (0x10f, vec![]), (0x122, vec![]),
+            (0x110, vec![]), (0x124, vec![]), (0x108, vec![2, 3, 1]), (0x105, vec![]),
+            (0x122, vec![]),
+            (0x406, vec![5]), (0x10f, vec![]), (0x124, vec![]),
+            (0x41b, vec![251, 5, 255]), (0x124, vec![]),
+            (0x201, vec![4]), (0x405, vec![1]), (0x405, vec![0]),
+        ];
+        let count = expected.len();
+        expected.reverse();
+        s.writer = Box::new(Echo(tx, expected));
+        s.refresh();
+        s.run(Cmd::SetEq(5, None));
+        s.run(Cmd::SetBass(-1));
+        s.run(Cmd::Fit(true));
+        s.run(Cmd::Fit(false));
+        s.run(Cmd::SetDynamicAudio(true));
+        s.run(Cmd::SetMisc(proto::MISC_MULTIPOINT, true));
+        assert_eq!(s.seq as usize, count);
     }
 
     #[test]

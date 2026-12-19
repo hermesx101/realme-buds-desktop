@@ -25,6 +25,8 @@ pub const EQ_CUSTOM_REQ: u16 = 0x0122;
 pub const EQ_CUSTOM_SET: u16 = 0x0418;
 pub const VOLBOOST_REQ: u16 = 0x0110;
 pub const VOLBOOST_SET: u16 = 0x0407;
+pub const FIT_TEST: u16 = 0x0405;
+pub const BASS_REQ: u16 = 0x0124;
 pub const BANDS_REQ: u16 = 0x012C;
 pub const BAND_SET: u16 = 0x041B;
 pub const NOTIFY: u16 = 0x0204;
@@ -62,6 +64,7 @@ pub fn action_name(code: u8) -> Option<&'static str> {
         0x06 => "Next track",
         0x0B => "Volume up",
         0x0C => "Volume down",
+        0x0D => "Switch device",
         0x04 => "Voice assistant",
         0x08 => "Noise control",
         0x11 => "Game mode",
@@ -70,8 +73,9 @@ pub fn action_name(code: u8) -> Option<&'static str> {
 }
 
 /// What realme Link offers per gesture on the Air7.
-pub fn gesture_actions(gesture: u16) -> &'static [u8] {
+pub fn gesture_actions(gesture: u16, air6: bool) -> &'static [u8] {
     match gesture {
+        0x0301 if air6 => &[0x01, 0x05, 0x06, 0x04, 0x0D, 0x00],
         0x0201 | 0x0301 => &[0x01, 0x05, 0x06, 0x04, 0x00],
         0x0401 => &[0x08, 0x04, 0x11, 0x00],
         _ => &[],
@@ -164,6 +168,7 @@ pub struct State {
     pub battery: BTreeMap<u8, (Option<u8>, bool)>,
     /// 1 left, 2 right -> code
     pub wear: BTreeMap<u8, u8>,
+    pub wear_reads: u64,
     pub anc_mode: Option<u8>,
     /// strength the user picked: 0x04/0x10/0x08/0x20
     pub anc_level: Option<u8>,
@@ -176,8 +181,25 @@ pub struct State {
     pub eq_preset: Option<u8>,
     /// id -> (name, raw entry bytes)
     pub custom_eqs: BTreeMap<u8, (String, Vec<u8>)>,
+    pub bass: Option<i8>,
+    pub fit: Option<[Option<u8>; 2]>,
     pub vol_boost: Option<bool>,
     pub bands: BTreeMap<u8, i8>,
+}
+
+impl State {
+    pub fn can_locate(&self) -> bool {
+        self.connected && self.is_air6() && matches!(
+            (self.wear.get(&1).copied(), self.wear.get(&2).copied()),
+            (Some(1), Some(0 | 1)) | (Some(0), Some(1))
+        )
+    }
+
+    pub fn is_air6(&self) -> bool {
+        // Keep Air6 Pro and other firmware families on the original path.
+        let name: String = self.name.split_whitespace().collect();
+        name.eq_ignore_ascii_case("realmebudsair6") || name.eq_ignore_ascii_case("budsair6")
+    }
 }
 
 impl Default for State {
@@ -188,6 +210,7 @@ impl Default for State {
             firmware: String::new(),
             battery: BTreeMap::new(),
             wear: BTreeMap::new(),
+            wear_reads: 0,
             anc_mode: None,
             anc_level: None,
             anc_smart: None,
@@ -197,6 +220,8 @@ impl Default for State {
             devices: Vec::new(),
             eq_preset: None,
             custom_eqs: BTreeMap::new(),
+            bass: None,
+            fit: None,
             vol_boost: None,
             bands: BTreeMap::new(),
         }
@@ -206,11 +231,32 @@ impl Default for State {
 /// Update state from one inbound packet. Returns true if anything changed.
 /// Short or malformed payloads are read as far as they go instead of failing.
 pub fn apply(state: &mut State, cmd: u16, p: &[u8]) -> bool {
+    if matches!(cmd, 0x8124 | 0x0508) {
+        let data = if cmd == 0x8124 && p.first() == Some(&0) { &p[1..] } else { p };
+        if let [0xfb, 5, v] = data {
+            if (-5..=5).contains(&(*v as i8)) {
+                state.bass = Some(*v as i8);
+                return true;
+            }
+        }
+        return false;
+    }
+    if cmd == RESP | FIT_TEST {
+        state.fit = if p.first() == Some(&0) { None } else { Some([None, None]) };
+        return true;
+    }
     if cmd == NOTIFY && !p.is_empty() {
         match p[0] {
             0x01 => battery(state, p),
             0x02 => wear(state, p),
             0x03 => anc(state, p),
+            0x04 if p.len() >= 3 => {
+                let mut result = [None; 2];
+                for pair in p[1..].chunks_exact(2) {
+                    if matches!(pair[0], 1 | 2) { result[pair[0] as usize - 1] = Some(pair[1]); }
+                }
+                state.fit = Some(result);
+            }
             0x05 if p.len() >= 2 => {
                 state.misc.insert(MISC_GAME, p[1] == 1);
             }
@@ -225,7 +271,11 @@ pub fn apply(state: &mut State, cmd: u16, p: &[u8]) -> bool {
     match cmd & !RESP {
         BATTERY_REQ => battery(state, p),
         FIRMWARE_REQ => state.firmware = firmware(p),
-        STATUS_REQ => wear(state, p),
+        STATUS_REQ => {
+            if state.is_air6() { state.wear.remove(&1); state.wear.remove(&2); }
+            wear(state, p);
+            state.wear_reads = state.wear_reads.wrapping_add(1);
+        }
         ANC_REQ => anc(state, p),
         MISC_REQ => {
             let n = p.get(1).copied().unwrap_or(0) as usize;
@@ -269,11 +319,36 @@ fn custom_eqs(state: &mut State, p: &[u8]) {
         let nlen = p[i + 4] as usize;
         let Some(&nb) = p.get(i + 5 + nlen) else { break };
         let name = String::from_utf8_lossy(&p[i + 5..i + 5 + nlen]).into_owned();
-        let end = (i + 6 + nlen + 3 * nb as usize).min(p.len());
+        let end = i + 6 + nlen + 3 * nb as usize;
+        if end > p.len() { return; }
         out.insert(p[i + 3], (name, p[i..end].to_vec()));
         i = end;
     }
     state.custom_eqs = out;
+}
+
+/// A custom entry starts with the selected flag on read and action 2 on write.
+/// Preserve its UTF-8 name, firmware-specific frequencies and signed limits.
+pub fn eq_bands(raw: &[u8]) -> Option<Vec<(u16, i8)>> {
+    let count = 5 + *raw.get(4)? as usize;
+    let n = *raw.get(count)? as usize;
+    let data = &raw[count + 1..];
+    if n == 0 || data.len() != 3 * n { return None; }
+    Some(data.chunks_exact(3).map(|b| (u16::from_le_bytes([b[0], b[1]]), b[2] as i8)).collect())
+}
+
+pub fn custom_write(raw: &[u8], gains: Option<&[i8]>) -> Option<Vec<u8>> {
+    let bands = eq_bands(raw)?;
+    let mut payload = raw.to_vec();
+    payload[0] = 2;
+    if let Some(gains) = gains {
+        let limits = (raw[1] as i8)..=(raw[2] as i8);
+        if gains.len() != bands.len() || !gains.iter().all(|g| limits.contains(g)) { return None; }
+        for (i, &gain) in gains.iter().enumerate() {
+            payload[8 + raw[4] as usize + i * 3] = gain as u8;
+        }
+    }
+    Some(payload)
 }
 
 fn battery(state: &mut State, p: &[u8]) {
@@ -363,6 +438,62 @@ fn devices(state: &mut State, p: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn air6_readback() {
+        let mut s = State::default();
+        for name in ["realme Buds Air6 Pro", "realme Buds Air7", "realme Buds Air60"] {
+            s.name = name.into();
+            assert!(!s.is_air6());
+        }
+        for name in ["realme Buds Air6", "REALME Buds Air 6", "Buds Air6"] {
+            s.name = name.into();
+            assert!(s.is_air6());
+        }
+        // Air6 firmware 1.1.0.71
+        assert!(apply(&mut s, 0x8106, &hex("00 03 01 5a 02 5a 03 00")));
+        assert_eq!(s.battery[&1], (Some(90), false));
+        assert_eq!(s.battery[&3], (None, false));
+        assert!(apply(&mut s, 0x810c, &hex("00 01 01 20")));
+        assert_eq!(s.anc_level, Some(0x20));
+        assert!(!apply(&mut s, 0x810c, &hex("01 01 01 00")));
+        assert!(apply(&mut s, 0x810f, &[0, 5]));
+        assert_eq!(s.eq_preset, Some(5));
+    }
+
+    #[test]
+    fn custom_eq_payload() {
+        let raw = hex("01 fa 06 05 02 41 42 02 3e 00 fe 80 3e 04");
+        assert_eq!(eq_bands(&raw).unwrap(), [(62, -2), (16000, 4)]);
+        assert_eq!(custom_write(&raw, None).unwrap(), hex("02 fa 06 05 02 41 42 02 3e 00 fe 80 3e 04"));
+        assert_eq!(custom_write(&raw, Some(&[-6, 6])).unwrap(), hex("02 fa 06 05 02 41 42 02 3e 00 fa 80 3e 06"));
+        assert!(custom_write(&raw, Some(&[-7, 1])).is_none());
+        assert!(custom_write(&raw[..13], None).is_none());
+    }
+
+    #[test]
+    fn air6_bass_and_fit() {
+        let mut s = State::default();
+        assert!(apply(&mut s, 0x8124, &[0, 251, 5, 255]));
+        assert_eq!(s.bass, Some(-1));
+        assert!(!apply(&mut s, 0x8124, &[0, 251, 5, 6]));
+        assert!(apply(&mut s, NOTIFY, &[4, 1, 1, 2, 1]));
+        assert_eq!(s.fit, Some([Some(1), Some(1)]));
+        assert!(apply(&mut s, NOTIFY, &[4, 2, 6]));
+        assert_eq!(s.fit, Some([None, Some(6)]));
+    }
+
+    #[test]
+    fn locator_requires_fresh_out_of_ear_status() {
+        let mut s = State { connected: true, name: "realme Buds Air6".into(), ..Default::default() };
+        assert!(!s.can_locate());
+        for (left, right, expected) in [(1,1,true), (1,0,true), (3,1,false), (1,3,false), (0,0,false)] {
+            apply(&mut s, RESP | STATUS_REQ, &[0,2,1,left,2,right]);
+            assert_eq!(s.can_locate(), expected);
+        }
+        apply(&mut s, RESP | STATUS_REQ, &[0,1,1,1]);
+        assert!(!s.can_locate());
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace().map(|h| u8::from_str_radix(h, 16).unwrap()).collect()

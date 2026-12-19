@@ -52,7 +52,7 @@ pub struct TileDef {
 
 pub const TILES: [TileDef; 6] = [
     TileDef { caption: "Game mode", tip: "Lowers latency so sound stays in sync with the picture.", misc: Some(proto::MISC_GAME) },
-    TileDef { caption: "HD sound", tip: "Uses LHDC 5.0 on phones that support it; Windows uses AAC or SBC.", misc: Some(proto::MISC_HIRES) },
+    TileDef { caption: "HD sound", tip: "Changing HD sound can disconnect the buds. Windows uses AAC or SBC.", misc: Some(proto::MISC_HIRES) },
     TileDef { caption: "Volume enhancer", tip: "Raises the maximum volume of the buds.", misc: None },
     TileDef { caption: "Dual connection", tip: "Stays connected to two devices at once and switches between them.", misc: Some(proto::MISC_MULTIPOINT) },
     TileDef { caption: "Auto play/pause", tip: "Taking a bud out pauses playback; putting it back in resumes.", misc: Some(proto::MISC_AUTOPAUSE) },
@@ -187,13 +187,35 @@ pub struct Extra {
     pub scale: f32,
 }
 
+pub fn warn_hd_sound(w: &MainWindow, on: bool) {
+    w.set_dialog_title(if on { "Turn on HD sound?" } else { "Turn off HD sound?" }.into());
+    w.set_dialog_text("Changing HD sound can disconnect your earbuds and interrupt music or calls. If they don’t reconnect automatically, reconnect them in Bluetooth settings.".into());
+    w.set_dialog_open(true);
+}
+
+pub fn open_eq(w: &MainWindow, s: &State) -> Option<()> {
+    let id = s.eq_preset?;
+    let (name, raw) = s.custom_eqs.get(&id)?;
+    let bands = proto::eq_bands(raw)?;
+    if !s.connected || bands.len() != 6 || raw[1..3] != [0xfa, 6] { return None; }
+    w.set_edit_id(id as i32);
+    w.set_edit_name(name.as_str().into());
+    w.set_gain_limit(raw[2] as i32);
+    w.set_frequencies(model(bands.iter().map(|(hz, _)| SharedString::from(hz.to_string())).collect()));
+    w.set_gains(model(bands.iter().map(|(_, g)| *g as i32).collect()));
+    w.set_page(3);
+    Some(())
+}
+
 pub fn render(w: &MainWindow, s: &State, photos: &mut Photos, x: &Extra) {
     let en = s.connected;
+    w.set_air6(s.is_air6());
     w.set_connected(en);
     w.set_name(s.name.as_str().into());
     w.set_firmware(s.firmware.as_str().into());
 
-    let (ph, rd) = case_view(s, photos, x.colour, x.scale);
+    let colour = if s.is_air6() { crate::photos::AIR6_SILVER } else { x.colour };
+    let (ph, rd) = case_view(s, photos, colour, x.scale);
     w.set_photos(model(ph));
     w.set_readings(model(rd));
 
@@ -204,12 +226,23 @@ pub fn render(w: &MainWindow, s: &State, photos: &mut Photos, x: &Extra) {
     w.set_noise_enabled(en && !no_ear);
     w.set_noise_hint(no_ear);
 
-    let dyn_on = s.misc.get(&proto::MISC_DYNAUDIO).copied().unwrap_or(false);
+    let dyn_on = !s.is_air6() && s.misc.get(&proto::MISC_DYNAUDIO).copied().unwrap_or(false);
+    w.set_bass_on(s.misc.get(&proto::MISC_DYNAUDIO).copied().unwrap_or(false));
+    w.set_bass_value(s.bass.unwrap_or_default() as i32);
+    w.set_bass_known(s.bass.is_some());
+    w.set_audio_locator(cfg!(windows) && s.is_air6());
+    w.set_locator_ready(s.can_locate());
+    w.set_fit_ready(en && wears == [Some(IN_EAR); 2]);
     w.set_dynamic(dyn_on);
     w.set_dynamic_enabled(en && s.misc.contains_key(&proto::MISC_DYNAUDIO));
     let eqs = eq_items(s);
     let cur = if en { s.eq_preset.and_then(|p| eqs.iter().position(|(k, _)| *k == p)) } else { None };
     w.set_eq_items(model(eqs.into_iter().map(|(_, n)| SharedString::from(n)).collect()));
+    w.set_can_edit(en && s.eq_preset.and_then(|id| s.custom_eqs.get(&id)).is_some_and(|(_, raw)| {
+        proto::eq_bands(raw).is_some_and(|b| b.len() == 6 && raw[1..3] == [0xfa, 6])
+    }));
+    w.set_missing_eq(en && s.custom_eqs.is_empty());
+    if !en && w.get_page() == 3 { w.set_page(0); }
     w.set_eq_current(cur.map_or(-1, |i| i as i32));
     w.set_eq_enabled(en && s.eq_preset.is_some());
     w.set_bands(model(proto::BANDS.iter().map(|(b, _)| s.bands.get(b).copied().unwrap_or(0).clamp(-5, 5) as i32).collect()));
@@ -247,7 +280,7 @@ pub fn render(w: &MainWindow, s: &State, photos: &mut Photos, x: &Extra) {
             w.set_touch_right(model(rows));
         }
     }
-    let buds = ["left", "right"].map(|k| photo(photos, x.colour, k, 186.0 / 2.0 + 6.0, 12.0 + 60.0, 116.0, 1.0, x.scale));
+    let buds = ["left", "right"].map(|k| photo(photos, colour, k, 186.0 / 2.0 + 6.0, 12.0 + 60.0, 116.0, 1.0, x.scale));
     w.set_bud_photos(model(buds.to_vec()));
 
     let devs = s
@@ -264,7 +297,8 @@ pub fn render(w: &MainWindow, s: &State, photos: &mut Photos, x: &Extra) {
 
     let mut colour_entry = entry("Buds colour", false, true);
     colour_entry.submenu = true;
-    w.set_overflow_entries(model(vec![colour_entry, entry("Find buds", x.find_on, en)]));
+    let find = entry("Find buds", x.find_on, en);
+    w.set_overflow_entries(model(if s.is_air6() { vec![find] } else { vec![colour_entry, find] }));
     w.set_colour_entries(model(COLOURS.iter().map(|(id, n)| entry(n, *id == x.colour, true)).collect()));
 }
 
