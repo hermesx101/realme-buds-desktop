@@ -21,6 +21,7 @@ mod windows;
 pub enum Cmd {
     Refresh,
     CheckWear,
+    RetryEq,
     SetAnc(u8),
     SetMisc(u8, bool),
     SetTouch(u8, u16, u8),
@@ -131,7 +132,9 @@ fn run(t: &mut dyn Transport, rx: Receiver<Msg>, tx: Sender<Msg>, publish: Arc<d
                         Ok(n) => n,
                     };
                     for (cmd, payload) in deframer.feed(&buf[..n]) {
-                        if cmd & proto::RESP != 0 {
+                        // Let the Air6 retry logic see the decoded list before waking the sender.
+                        let defer = cmd == (proto::RESP | proto::EQ_CUSTOM_REQ) && reader_state.lock().unwrap().is_air6();
+                        if !defer && cmd & proto::RESP != 0 {
                             let _ = reply_tx.send(cmd & !proto::RESP);
                         }
                         let changed = {
@@ -141,13 +144,14 @@ fn run(t: &mut dyn Transport, rx: Receiver<Msg>, tx: Sender<Msg>, publish: Arc<d
                         if let Some(s) = changed {
                             reader_pub(s);
                         }
+                        if defer { let _ = reply_tx.send(proto::EQ_CUSTOM_REQ); }
                     }
                 }
                 let _ = closed_tx.send(Msg::Closed);
             })
             .expect("spawn reader thread");
 
-        let mut sess = Session { writer: link.writer, replies: reply_rx, seq: 0, state: state.clone(), alive: true };
+        let mut sess = Session { publish: publish.clone(), writer: link.writer, replies: reply_rx, seq: 0, state: state.clone(), alive: true };
         sess.refresh();
         while sess.alive {
             match rx.recv() {
@@ -168,6 +172,7 @@ fn run(t: &mut dyn Transport, rx: Receiver<Msg>, tx: Sender<Msg>, publish: Arc<d
 }
 
 struct Session {
+    publish: Arc<dyn Fn(State) + Send + Sync>,
     writer: Box<dyn Write + Send>,
     replies: Receiver<u16>,
     seq: u8,
@@ -234,7 +239,7 @@ impl Session {
         let air6 = self.state.lock().unwrap().is_air6();
         if air6 && self.handle_air6(&c) { return; }
         match c {
-            Cmd::Fit(_) | Cmd::SetBass(_) | Cmd::CheckWear | Cmd::SaveEq(..) => {}
+            Cmd::RetryEq | Cmd::Fit(_) | Cmd::SetBass(_) | Cmd::CheckWear | Cmd::SaveEq(..) => {}
             Cmd::Refresh => self.refresh(),
             Cmd::SetAnc(mode) => {
                 self.send(proto::ANC_SET, &[proto::ANC_TYPE_MODE, 1, mode]);
@@ -297,7 +302,7 @@ mod tests {
         let (_tx, rx) = channel();
         // no replies arrive, so every send times out after 2 s; keep tests short by closing it
         drop(_tx);
-        let s = Session { writer: Box::new(Rec(log.clone())), replies: rx, seq: 0, state: Arc::new(Mutex::new(State::default())), alive: true };
+        let s = Session { publish: Arc::new(|_| {}), writer: Box::new(Rec(log.clone())), replies: rx, seq: 0, state: Arc::new(Mutex::new(State::default())), alive: true };
         (s, log)
     }
 
@@ -310,7 +315,7 @@ mod tests {
         loop {
             let s = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
             assert!(s.is_air6());
-            if !s.firmware.is_empty() {
+            if !s.firmware.is_empty() && s.preset_read != proto::PresetRead::Loading {
                 println!("{} firmware {}, battery {:?}, ANC {:?}, EQ {:?}, custom EQ count {}",
                     s.name, s.firmware, s.battery, s.anc_level, s.eq_preset, s.custom_eqs.len());
                 for (id, (_, raw)) in &s.custom_eqs {
@@ -350,6 +355,7 @@ mod tests {
         s.run(Cmd::SetBass(-1));
         s.run(Cmd::Fit(true));
         s.run(Cmd::CheckWear);
+        s.run(Cmd::RetryEq);
         s.run(Cmd::SaveEq(4, vec![1; 6]));
         assert_eq!(s.seq as usize, count);
     }
@@ -377,7 +383,8 @@ mod tests {
             (0x10d, vec![5, 4, 6, 8, 0x18, 0x1d]), (0x10f, vec![]), (0x122, vec![]),
             (0x110, vec![]), (0x124, vec![]), (0x108, vec![2, 3, 1]), (0x105, vec![]),
             (0x122, vec![]),
-            (0x406, vec![5]), (0x10f, vec![]), (0x124, vec![]),
+            (0x10f, vec![]), (0x122, vec![]), (0x122, vec![]),
+            (0x406, vec![5]), (0x10f, vec![]), (0x124, vec![]), (0x122, vec![]),
             (0x41b, vec![251, 5, 255]), (0x124, vec![]),
             (0x201, vec![4]), (0x405, vec![1]), (0x405, vec![0]),
         ];
@@ -385,6 +392,9 @@ mod tests {
         expected.reverse();
         s.writer = Box::new(Echo(tx, expected));
         s.refresh();
+        assert_eq!(s.state.lock().unwrap().preset_read, proto::PresetRead::Failed);
+        s.run(Cmd::RetryEq);
+        assert_eq!(s.state.lock().unwrap().preset_read, proto::PresetRead::Failed);
         s.run(Cmd::SetEq(5));
         s.run(Cmd::SetBass(-1));
         s.run(Cmd::Fit(true));

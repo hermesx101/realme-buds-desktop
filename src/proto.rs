@@ -159,6 +159,9 @@ pub struct Device {
     pub is_self: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PresetRead { Loading, Received, Failed }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct State {
     pub connected: bool,
@@ -179,6 +182,7 @@ pub struct State {
     pub touch: BTreeMap<(u8, u16), u8>,
     pub devices: Vec<Device>,
     pub eq_preset: Option<u8>,
+    pub preset_read: PresetRead,
     /// id -> (name, raw entry bytes)
     pub custom_eqs: BTreeMap<u8, (String, Vec<u8>)>,
     pub bass: Option<i8>,
@@ -219,6 +223,7 @@ impl Default for State {
             touch: BTreeMap::new(),
             devices: Vec::new(),
             eq_preset: None,
+            preset_read: PresetRead::Loading,
             custom_eqs: BTreeMap::new(),
             bass: None,
             fit: None,
@@ -326,6 +331,11 @@ fn custom_eqs(state: &mut State, p: &[u8]) {
         let end = end.min(p.len());
         out.insert(p[i + 3], (name, p[i..end].to_vec()));
         i = end;
+    }
+    if state.is_air6() {
+        // Never replace a complete list with a truncated reply.
+        if out.len() != p[1] as usize { return; }
+        state.preset_read = PresetRead::Received;
     }
     state.custom_eqs = out;
 }
@@ -462,6 +472,22 @@ mod tests {
         assert!(!apply(&mut s, 0x810c, &hex("01 01 01 00")));
         assert!(apply(&mut s, 0x810f, &[0, 5]));
         assert_eq!(s.eq_preset, Some(5));
+    }
+
+    #[test]
+    fn air6_preset_read_distinguishes_pending_empty_and_incomplete() {
+        let mut s = State { name: "realme Buds Air6".into(), ..Default::default() };
+        let cmd = RESP | EQ_CUSTOM_REQ;
+        apply(&mut s, cmd, &[0, 1]);
+        assert_eq!(s.preset_read, PresetRead::Loading);
+        s.preset_read = PresetRead::Failed;
+        apply(&mut s, cmd, &hex("00 01 01 fa 06 05 02 41 42 01 3e 00 fe"));
+        assert_eq!(s.preset_read, PresetRead::Received);
+        apply(&mut s, cmd, &[0, 2, 1]);
+        assert!(s.custom_eqs.contains_key(&5));
+        apply(&mut s, cmd, &[0, 0]);
+        assert!(s.custom_eqs.is_empty());
+        assert_eq!(s.preset_read, PresetRead::Received);
     }
 
     #[test]

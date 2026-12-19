@@ -16,14 +16,39 @@ impl Session {
         );
         misc[0] = (misc.len() - 1) as u8;
         self.send(proto::MISC_REQ, &misc);
-        self.send(proto::EQ_PRESET_REQ, &[]);
-        self.send(proto::EQ_CUSTOM_REQ, &[]);
+        self.begin_eq_read();
         self.send(proto::VOLBOOST_REQ, &[]);
         self.send(proto::BASS_REQ, &[]);
         self.send(proto::TOUCH_REQ, &[0x02, 0x03, 0x01]);
         self.send(proto::FIRMWARE_REQ, &[]);
+        self.finish_eq_read();
+    }
+
+    fn begin_eq_read(&mut self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.custom_eqs.is_empty() && state.preset_read != proto::PresetRead::Loading {
+                state.preset_read = proto::PresetRead::Loading;
+                (self.publish)(state.clone());
+            }
+        }
+        self.send(proto::EQ_PRESET_REQ, &[]);
+        self.send(proto::EQ_CUSTOM_REQ, &[]);
+    }
+
+    fn finish_eq_read(&mut self) {
+        if !self.alive || !self.state.lock().unwrap().custom_eqs.is_empty() {
+            return;
+        }
+        // Some buds need a short pause after establishing the control connection.
+        std::thread::sleep(std::time::Duration::from_millis(350));
         if self.state.lock().unwrap().custom_eqs.is_empty() {
             self.send(proto::EQ_CUSTOM_REQ, &[]);
+        }
+        let mut state = self.state.lock().unwrap();
+        if self.alive && state.preset_read == proto::PresetRead::Loading {
+            state.preset_read = proto::PresetRead::Failed;
+            (self.publish)(state.clone());
         }
     }
 
@@ -33,6 +58,10 @@ impl Session {
             Cmd::SetMisc(proto::MISC_MULTIPOINT, _)
             | Cmd::SetBand(..)
             | Cmd::SetDynamicAudio(_) => {}
+            Cmd::RetryEq => {
+                self.begin_eq_read();
+                self.finish_eq_read();
+            }
             Cmd::CheckWear => self.send(proto::STATUS_REQ, &[]),
             Cmd::Fit(start) => {
                 if start {
@@ -56,6 +85,11 @@ impl Session {
                 self.send(proto::EQ_PRESET_SET, &[id]);
                 self.send(proto::EQ_PRESET_REQ, &[]);
                 self.send(proto::BASS_REQ, &[]);
+                if matches!(id, 4 | 5)
+                    && self.state.lock().unwrap().preset_read == proto::PresetRead::Failed
+                {
+                    self.send(proto::EQ_CUSTOM_REQ, &[]);
+                }
             }
             Cmd::SaveEq(id, ref gains) => {
                 let payload = self

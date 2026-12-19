@@ -202,6 +202,9 @@ export component MainWindow inherits Window {
     in-out property <string> fit-status;
     callback fit-request(bool);
     in property <bool> can-edit;
+    callback retry-eq();
+    in property <bool> loading-eq;
+    in property <bool> empty-eq;
     in property <bool> missing-eq;
     in property <int> edit-id;
     in property <string> edit-name;
@@ -404,12 +407,16 @@ export component MainWindow inherits Window {
                 height: 32px;
                 Text {
                     x: 0; width: 266px;
-                    text: root.missing-eq ? "Custom presets unavailable" : root.can-edit ? "Custom equalizer" : "Select a custom preset to edit";
+                    text: !root.connected ? "Connect your earbuds" :
+                        root.loading-eq ? "Loading custom presets..." :
+                        root.empty-eq ? "No custom presets saved" :
+                        root.missing-eq ? "Could not read EQ values" :
+                        root.can-edit ? "Custom equalizer" : "Select a custom preset to edit";
                     color: Theme.dim;
                     font-size: Theme.meta;
                     vertical-alignment: center;
                 }
-                Rectangle {
+                if !root.loading-eq && root.connected: Rectangle {
                     x: parent.width - self.width;
                     width: 108px;
                     border-radius: 8px;
@@ -425,7 +432,7 @@ export component MainWindow inherits Window {
                     edit-area := TouchArea {
                         enabled: root.can-edit || root.missing-eq;
                         mouse-cursor: pointer;
-                        clicked => { if root.missing-eq { root.refresh(); } else { root.edit-eq(); } }
+                        clicked => { if root.missing-eq { root.retry-eq(); } else { root.edit-eq(); } }
                     }
                 }
             }

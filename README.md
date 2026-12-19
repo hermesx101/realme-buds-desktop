@@ -20,7 +20,9 @@ silver-and-orange render based on realme's product photos.
 
 Select a saved custom preset, then use **Edit EQ** to adjust its six bands from
 −6 to +6 dB. **Save & apply** writes the preset to the buds. Cancel discards the edits.
-If the buds do not return their custom list, use Retry. Dynamic Bass has its own
+If the Air6 times out while loading the list, firmware 1.1.0.71 still offers Custom1
+and Custom2 by slot number. Retry reads the EQ settings again. Editing requires
+the actual band values from the buds. Dynamic Bass has its own
 switch and one slider from −5 to +5. Game mode is the first tile. To check the seal,
 wear both earbuds, pause playback and open **Earbud fit test**. Start test plays
 a short sound. The test ends on a result, on leaving the screen or after 15 seconds.

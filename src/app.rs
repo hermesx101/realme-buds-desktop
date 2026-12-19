@@ -538,6 +538,7 @@ impl App {
 
 /// Connect the window's callbacks to the app.
 fn wire(w: &MainWindow) {
+    w.on_retry_eq(|| post(|a| a.send(Cmd::RetryEq)));
     w.on_refresh(|| post(|a| a.send(Cmd::Refresh)));
     w.on_noise_chosen(|i| post(move |a| a.on_noise(i as usize)));
     w.on_locator_request(|start| {

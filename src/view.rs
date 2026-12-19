@@ -79,6 +79,13 @@ pub fn noise_index(code: Option<u8>) -> i32 {
 pub fn eq_items(s: &State) -> Vec<(u8, String)> {
     let mut v: Vec<(u8, String)> =
         proto::EQ_PRESETS.iter().map(|(k, n)| (*k, if *k == 0 { "Original".to_string() } else { n.to_string() })).collect();
+    // This firmware still accepts the two slot IDs when the list read times out.
+    // Never invent band data or override an explicit empty list.
+    if s.is_air6() && s.firmware == "1.1.0.71" && s.custom_eqs.is_empty()
+        && s.preset_read == proto::PresetRead::Failed
+    {
+        v.extend([(4, "Custom1".into()), (5, "Custom2".into())]);
+    }
     v.extend(s.custom_eqs.iter().map(|(k, (n, _))| (*k, n.clone())));
     v
 }
@@ -241,7 +248,10 @@ pub fn render(w: &MainWindow, s: &State, photos: &mut Photos, x: &Extra) {
     w.set_can_edit(s.is_air6() && en && s.eq_preset.and_then(|id| s.custom_eqs.get(&id)).is_some_and(|(_, raw)| {
         proto::eq_bands(raw).is_some_and(|b| b.len() == 6 && raw[1..3] == [0xfa, 6])
     }));
-    w.set_missing_eq(en && s.custom_eqs.is_empty());
+    let missing = en && s.is_air6() && s.custom_eqs.is_empty();
+    w.set_loading_eq(missing && s.preset_read == proto::PresetRead::Loading);
+    w.set_missing_eq(missing && s.preset_read != proto::PresetRead::Loading);
+    w.set_empty_eq(missing && s.preset_read == proto::PresetRead::Received);
     if !en && w.get_page() == 3 { w.set_page(0); }
     w.set_eq_current(cur.map_or(-1, |i| i as i32));
     w.set_eq_enabled(en && s.eq_preset.is_some());
@@ -305,4 +315,19 @@ pub fn render(w: &MainWindow, s: &State, photos: &mut Photos, x: &Extra) {
 pub fn wave_path_for(s: &State) -> String {
     let (a0, a1) = wave_amp(if s.connected { noise_key(s) } else { None });
     wave_path(a0, a1)
+}
+
+#[test]
+fn air6_timeout_exposes_slots_without_inventing_gains() {
+    let mut s = State {
+        name: "realme Buds Air6".into(), firmware: "1.1.0.71".into(),
+        preset_read: proto::PresetRead::Failed, ..Default::default()
+    };
+    assert_eq!(&eq_items(&s)[4..], &[(4, "Custom1".to_string()), (5, "Custom2".to_string())]);
+    assert!(s.custom_eqs.is_empty());
+    s.preset_read = proto::PresetRead::Received;
+    assert_eq!(eq_items(&s).len(), 4);
+    s.preset_read = proto::PresetRead::Failed;
+    s.name = "realme Buds Air7".into();
+    assert_eq!(eq_items(&s).len(), 4);
 }

@@ -67,6 +67,13 @@ fn states() -> Vec<(&'static str, State)> {
     }
     t.custom_eqs.insert(5, ("Custom2".into(), raw));
     t.eq_preset = Some(5);
+    t.preset_read = proto::PresetRead::Received;
+    let mut pending = t.clone();
+    pending.custom_eqs.clear();
+    pending.preset_read = proto::PresetRead::Loading;
+    v.push(("air6_loading", pending.clone()));
+    pending.preset_read = proto::PresetRead::Failed;
+    v.push(("air6_retry", pending));
     v.push(("air6", t));
     let mut t = s.clone();
     t.wear = [(1, 0), (2, 0)].into();
